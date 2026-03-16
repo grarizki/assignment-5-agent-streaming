@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trip Planner Agent</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #f0f4f8;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 24px 16px;
+    }
+
+    h1 {
+      font-size: 1.5rem;
+      color: #1a202c;
+      margin-bottom: 4px;
+    }
+
+    .subtitle {
+      font-size: 0.875rem;
+      color: #718096;
+      margin-bottom: 24px;
+    }
+
+    #chat {
+      width: 100%;
+      max-width: 760px;
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+
+    .message {
+      padding: 12px 16px;
+      border-radius: 12px;
+      max-width: 85%;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+    }
+
+    .message.user {
+      background: #4299e1;
+      color: white;
+      align-self: flex-end;
+    }
+
+    .message.assistant {
+      background: white;
+      color: #2d3748;
+      align-self: flex-start;
+      border: 1px solid #e2e8f0;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+    }
+
+    .message.assistant.streaming::after {
+      content: "▋";
+      animation: blink 0.8s step-start infinite;
+    }
+
+    @keyframes blink {
+      50% { opacity: 0; }
+    }
+
+    #input-area {
+      width: 100%;
+      max-width: 760px;
+      display: flex;
+      gap: 8px;
+    }
+
+    #message-input {
+      flex: 1;
+      padding: 10px 14px;
+      border: 1px solid #cbd5e0;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      outline: none;
+      resize: none;
+      height: 44px;
+      line-height: 1.4;
+    }
+
+    #message-input:focus {
+      border-color: #4299e1;
+      box-shadow: 0 0 0 3px rgba(66,153,225,0.15);
+    }
+
+    #send-btn {
+      padding: 0 20px;
+      background: #4299e1;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+
+    #send-btn:hover { background: #3182ce; }
+    #send-btn:disabled { background: #a0aec0; cursor: not-allowed; }
+
+    .session-info {
+      font-size: 0.75rem;
+      color: #a0aec0;
+      width: 100%;
+      max-width: 760px;
+      margin-bottom: 8px;
+    }
+  </style>
+</head>
+<body>
+  <h1>✈️ Trip Planner Agent</h1>
+  <p class="subtitle">Ask me to plan any trip — I'll search the web and stream a full itinerary</p>
+
+  <div id="chat"></div>
+
+  <div class="session-info">Session: <span id="session-display"></span></div>
+
+  <div id="input-area">
+    <textarea
+      id="message-input"
+      placeholder="e.g. Plan a 3-day trip to Kyoto in April"
+      rows="1"
+    ></textarea>
+    <button id="send-btn">Send</button>
+  </div>
+
+  <script>
+    const chat = document.getElementById("chat");
+    const input = document.getElementById("message-input");
+    const sendBtn = document.getElementById("send-btn");
+    const sessionDisplay = document.getElementById("session-display");
+
+    // Generate or restore session ID
+    let sessionId = sessionStorage.getItem("trip_session_id");
+    if (!sessionId) {
+      sessionId = crypto.randomUUID();
+      sessionStorage.setItem("trip_session_id", sessionId);
+    }
+    sessionDisplay.textContent = sessionId.slice(0, 8) + "...";
+
+    function addMessage(role, text) {
+      const div = document.createElement("div");
+      div.className = `message ${role}`;
+      div.textContent = text;
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+      return div;
+    }
+
+    async function sendMessage() {
+      const message = input.value.trim();
+      if (!message) return;
+
+      input.value = "";
+      sendBtn.disabled = true;
+
+      addMessage("user", message);
+
+      const assistantDiv = addMessage("assistant", "");
+      assistantDiv.classList.add("streaming");
+
+      try {
+        const res = await fetch("/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: sessionId, message }),
+        });
+
+        if (!res.ok) {
+          assistantDiv.textContent = `Error: ${res.status} ${res.statusText}`;
+          assistantDiv.classList.remove("streaming");
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop(); // keep incomplete last line
+
+          for (const line of lines) {
+            if (!line.startsWith("data: ")) continue;
+            const payload = line.slice(6);
+            if (payload === "[DONE]") {
+              assistantDiv.classList.remove("streaming");
+              continue;
+            }
+            try {
+              const { type, delta } = JSON.parse(payload);
+              if (type === "text_delta") {
+                assistantDiv.textContent += delta;
+                chat.scrollTop = chat.scrollHeight;
+              }
+            } catch {
+              // ignore malformed chunks
+            }
+          }
+        }
+      } catch (err) {
+        assistantDiv.textContent = `Connection error: ${err.message}`;
+      } finally {
+        assistantDiv.classList.remove("streaming");
+        sendBtn.disabled = false;
+        input.focus();
+      }
+    }
+
+    sendBtn.addEventListener("click", sendMessage);
+
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+  </script>
+</body>
+</html>
